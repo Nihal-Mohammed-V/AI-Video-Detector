@@ -1,0 +1,25 @@
+# Environment files (never commit secrets)
+.env
+.env.local
+backend/.env
+frontend/.env.local
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+
+# Runtime data & large model weights
+backend/data/
+backend/models/*.onnx
+backend/models/*.tflite
+
+# OS / Editor
+.DS_Store
+Thumbs.db
