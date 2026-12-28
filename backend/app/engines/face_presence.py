@@ -88,8 +88,28 @@ class FacePresenceEngine(DetectionEngine):
                     )
         else:
             used_backend = "opencv_haar_fallback"
-            cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
-            cascade = cv2.CascadeClassifier(str(cascade_path))
+            haar_dir = getattr(getattr(cv2, "data", None), "haarcascades", None)
+            cascade_path = Path(haar_dir) / "haarcascade_frontalface_default.xml" if haar_dir else None
+            cascade = (
+                cv2.CascadeClassifier(str(cascade_path))
+                if cascade_path is not None and cascade_path.exists()
+                else None
+            )
+            if cascade is None or cascade.empty():
+                context["face_detections"] = []
+                return EngineResult(
+                    engine_name=self.name,
+                    engine_version=self.version,
+                    category=self.category,
+                    status="inconclusive",
+                    score=None,
+                    summary="Face detector unavailable offline (BlazeFace TFLite missing and OpenCV Haar cascade not found).",
+                    limitations=[
+                        "Download blaze_face_short_range.tflite via scripts/download_models.py or install opencv-python-headless<5.",
+                    ],
+                    evidence=[],
+                    execution_ms=round((time.perf_counter() - t0) * 1000, 2),
+                )
             for f in frames:
                 gray = cv2.cvtColor(f.rgb, cv2.COLOR_RGB2GRAY)
                 rects = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))

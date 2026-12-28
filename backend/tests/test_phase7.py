@@ -53,10 +53,11 @@ def test_onnx_session_cache_reuses_instance(tmp_path: Path) -> None:
     assert out.shape == (1, 2)
 
 
-def test_c2pa_ai_assertion_parser_flags_trained_algorithmic_media(tmp_path: Path) -> None:
-    fake_mp4 = tmp_path / "c2pa_ai.mp4"
+def test_c2pa_spoofed_bytes_are_not_trusted_as_verified_ai(tmp_path: Path) -> None:
+    fake_mp4 = tmp_path / "c2pa_spoof.mp4"
     fake_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"jumbc2pa" + b"c2pa.actions" + b"trainedAlgorithmicMedia" + b"Google")
     res = ProvenanceEngine().analyze(str(fake_mp4), {"raw_metadata": {}})
     assert res.status == "completed"
-    assert res.score == 0.95
-    assert any(ev.severity == "high" and "trainedAlgorithmicMedia" in ev.description for ev in res.evidence)
+    assert res.score is not None and res.score < 0.3
+    assert not any(ev.severity == "high" for ev in res.evidence)
+    assert any("untrusted" in ev.description.lower() or "no valid c2pa" in ev.description.lower() for ev in res.evidence)

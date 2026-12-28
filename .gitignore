@@ -19,6 +19,7 @@ frontend/out/
 backend/data/
 backend/models/*.onnx
 backend/models/*.tflite
+backend/models/manifest.json
 
 # OS / Editor
 .DS_Store

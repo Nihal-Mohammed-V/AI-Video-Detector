@@ -1,4 +1,16 @@
 export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000";
+export const API_KEY = process.env.NEXT_PUBLIC_API_KEY || "";
+
+function authHeaders(extra?: HeadersInit): HeadersInit {
+  const headers: Record<string, string> = {};
+  if (API_KEY) {
+    headers["X-API-Key"] = API_KEY;
+  }
+  if (extra) {
+    Object.assign(headers, extra);
+  }
+  return headers;
+}
 
 export interface VideoRecord {
   id: string;
@@ -94,13 +106,16 @@ export interface UploadResponse {
 }
 
 export async function listVideos(): Promise<VideoRecord[]> {
-  const res = await fetch(`${API_BASE}/api/videos`, { cache: "no-store" });
+  const res = await fetch(`${API_BASE}/api/videos`, { cache: "no-store", headers: authHeaders() });
   if (!res.ok) throw new Error(`Failed to load videos (${res.status})`);
   return res.json();
 }
 
 export async function listJobsForVideo(videoId: string): Promise<AnalysisJob[]> {
-  const res = await fetch(`${API_BASE}/api/jobs/video/${videoId}`, { cache: "no-store" });
+  const res = await fetch(`${API_BASE}/api/jobs/video/${videoId}`, {
+    cache: "no-store",
+    headers: authHeaders(),
+  });
   if (!res.ok) throw new Error(`Failed to load jobs (${res.status})`);
   return res.json();
 }
@@ -113,6 +128,7 @@ export async function uploadVideo(file: File, mode: "local" | "hybrid_gpu"): Pro
   const res = await fetch(`${API_BASE}/api/videos/upload`, {
     method: "POST",
     body: form,
+    headers: authHeaders(),
   });
 
   if (!res.ok) {
@@ -123,18 +139,25 @@ export async function uploadVideo(file: File, mode: "local" | "hybrid_gpu"): Pro
 }
 
 export async function deleteVideo(videoId: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/videos/${videoId}`, { method: "DELETE" });
+  const res = await fetch(`${API_BASE}/api/videos/${videoId}`, {
+    method: "DELETE",
+    headers: authHeaders(),
+  });
   if (!res.ok) throw new Error(`Delete failed (${res.status})`);
 }
 
 export async function cancelJob(jobId: string): Promise<AnalysisJob> {
-  const res = await fetch(`${API_BASE}/api/jobs/${jobId}/cancel`, { method: "POST" });
+  const res = await fetch(`${API_BASE}/api/jobs/${jobId}/cancel`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
   if (!res.ok) throw new Error(`Cancel failed (${res.status})`);
   return res.json();
 }
 
 export function jobWsUrl(jobId: string): string {
-  return API_BASE.replace(/^http/, "ws") + `/api/jobs/${jobId}/ws`;
+  const base = API_BASE.replace(/^http/, "ws") + `/api/jobs/${jobId}/ws`;
+  return API_KEY ? `${base}?api_key=${encodeURIComponent(API_KEY)}` : base;
 }
 
 export function jobExportJsonUrl(jobId: string): string {
@@ -149,7 +172,12 @@ export function videoStreamUrl(videoId: string): string {
   return `${API_BASE}/api/videos/${videoId}/stream`;
 }
 
-export async function fetchHealth(): Promise<{ status: string; remote_gpu_configured: boolean }> {
+export async function fetchHealth(): Promise<{
+  status: string;
+  remote_gpu_configured: boolean;
+  auth_enabled?: boolean;
+  rate_limit_enabled?: boolean;
+}> {
   const res = await fetch(`${API_BASE}/api/health`, { cache: "no-store" });
   if (!res.ok) throw new Error(`Health check failed (${res.status})`);
   return res.json();
@@ -158,7 +186,7 @@ export async function fetchHealth(): Promise<{ status: string; remote_gpu_config
 export async function rerunJob(videoId: string, mode: "local" | "hybrid_gpu"): Promise<AnalysisJob> {
   const res = await fetch(`${API_BASE}/api/jobs`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ video_id: videoId, mode }),
   });
   if (!res.ok) {

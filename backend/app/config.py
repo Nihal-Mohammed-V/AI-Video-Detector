@@ -30,6 +30,12 @@ class Settings(BaseSettings):
     max_workers: int = 2
     stage2_concurrency: int = 2
 
+    # Optional authentication & rate limiting (enable before exposing beyond localhost)
+    api_key: Optional[str] = None
+    rate_limit_enabled: bool = True
+    rate_limit_per_minute: int = 120
+    upload_rate_limit_per_minute: int = 20
+
     # Optional remote/Colab GPU worker hook (Mode B)
     remote_gpu_worker_url: Optional[str] = None
     remote_gpu_api_key: Optional[str] = None

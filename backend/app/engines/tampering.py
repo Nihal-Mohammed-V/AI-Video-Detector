@@ -115,11 +115,43 @@ class TamperingScreeningEngine(DetectionEngine):
                 )
             )
 
-        raw_score = min(1.0, (scene_cut_count * 0.25) + (duplicate_count * 0.15) + (len(pts_anomalies) * 0.25))
-        summary = (
-            f"Detected {scene_cut_count} abrupt scene cut(s), {duplicate_count} duplicate sampled frame(s), "
-            f"and {len(pts_anomalies)} PTS irregularity(ies)."
-        )
+        total_transitions = len(frames) - 1
+        duplicate_ratio = duplicate_count / max(1, total_transitions)
+        mostly_static = duplicate_ratio >= 0.85 and scene_cut_count == 0 and not pts_anomalies
+
+        if mostly_static:
+            # A static/unchanging clip (slide, title card, idle camera) is not evidence of tampering.
+            evidence = [
+                EvidenceItem(
+                    category="tampering",
+                    start_sec=frames[0].timestamp_sec,
+                    end_sec=frames[-1].timestamp_sec,
+                    severity="info",
+                    confidence=round(duplicate_ratio, 3),
+                    description=(
+                        f"Video appears mostly static/unchanging ({duplicate_count}/{total_transitions} consecutive "
+                        "sampled frame transitions are near-identical). Not scored as tampering."
+                    ),
+                    details={
+                        "duplicate_count": duplicate_count,
+                        "total_transitions": total_transitions,
+                        "duplicate_ratio": round(duplicate_ratio, 3),
+                        "mostly_static": True,
+                    },
+                )
+            ]
+            raw_score = 0.0
+            summary = (
+                f"Mostly static clip ({duplicate_count}/{total_transitions} near-identical transitions), "
+                f"0 abrupt scene cuts, and 0 PTS irregularities. No tampering signal."
+            )
+        else:
+            dup_component = min(0.35, duplicate_count * 0.1)
+            raw_score = min(1.0, (scene_cut_count * 0.25) + dup_component + (len(pts_anomalies) * 0.25))
+            summary = (
+                f"Detected {scene_cut_count} abrupt scene cut(s), {duplicate_count} duplicate sampled frame(s), "
+                f"and {len(pts_anomalies)} PTS irregularity(ies)."
+            )
 
         return EngineResult(
             engine_name=self.name,
@@ -131,6 +163,7 @@ class TamperingScreeningEngine(DetectionEngine):
             limitations=[
                 "Stage 1 uses sparse frame sampling; brief single-frame splices between sampled timestamps may be missed.",
                 "Scene cuts are normal in edited videos and do not alone prove malicious tampering.",
+                "Uniformly static clips (slides, still shots, idle feeds) are treated as informational rather than tampering.",
             ],
             evidence=evidence,
             execution_ms=round((time.perf_counter() - t0) * 1000, 2),

@@ -45,11 +45,16 @@ def build_aggregated_report(
         low_ev = [ev for ev in all_ev if ev.severity == "low"]
         scores = [e.score for e in eng_list if e.score is not None]
         statuses = {e.status for e in eng_list}
+        engine_names = {e.engine_name for e in eng_list}
+        has_inconclusive_or_failed = bool(statuses & {"inconclusive", "failed"})
+        only_face_presence = cat == "face_manipulation" and engine_names == {"face_presence_v1"}
 
         if high_or_med:
             verdict = "suspicious"
         elif low_ev:
             verdict = "review"
+        elif has_inconclusive_or_failed or only_face_presence:
+            verdict = "inconclusive"
         elif statuses == {"skipped"}:
             verdict = "skipped"
         elif "completed" not in statuses:
@@ -66,6 +71,7 @@ def build_aggregated_report(
 
     flagged_med_high = [m for m in timeline_markers if m["severity"] in ("medium", "high")]
     flagged_low = [m for m in timeline_markers if m["severity"] == "low"]
+    inconclusive_cats = [cat for cat, s in category_summaries.items() if s["verdict"] == "inconclusive"]
     if flagged_med_high:
         overall = (
             f"{stage_label} flagged {len(flagged_med_high)} medium/high-severity cue(s) across "
@@ -74,6 +80,11 @@ def build_aggregated_report(
     elif flagged_low:
         overall = (
             f"No high-severity anomalies in {stage_label}; {len(flagged_low)} minor/low-severity cue(s) noted for review."
+        )
+    elif inconclusive_cats:
+        overall = (
+            f"No strong manipulation cues detected in completed checks during {stage_label}, "
+            f"but {len(inconclusive_cats)} category(ies) were inconclusive ({', '.join(sorted(inconclusive_cats))})."
         )
     else:
         overall = f"{stage_label} found no strong manipulation cues across sampled frames."

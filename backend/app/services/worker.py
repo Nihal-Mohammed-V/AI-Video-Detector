@@ -113,11 +113,23 @@ class JobManager:
         final_result: dict[str, Any] | None = None,
         started_at: datetime | None = None,
         completed_at: datetime | None = None,
-    ) -> None:
+        cancel_event: threading.Event | None = None,
+    ) -> bool:
+        """Persist job updates safely. Returns False if update was skipped because job is cancelled."""
         with SessionLocal() as db:
             job = db.get(AnalysisJob, job_id)
             if job is None:
-                return
+                return False
+            is_cancelled = job.status == "cancelled" or (cancel_event is not None and cancel_event.is_set())
+            if is_cancelled and status != "cancelled":
+                if job.status != "cancelled":
+                    job.status = "cancelled"
+                    job.stage = "cancelled"
+                    job.completed_at = job.completed_at or _utcnow()
+                    db.commit()
+                    db.refresh(job)
+                    self._broadcast_job(job)
+                return False
             if status is not None:
                 job.status = status
             if stage is not None:
@@ -136,25 +148,38 @@ class JobManager:
                 job.completed_at = completed_at
             db.commit()
             db.refresh(job)
+            self._broadcast_job(job)
+            return True
 
-            self._broadcast(
-                job_id,
-                {
-                    "job_id": job.id,
-                    "status": job.status,
-                    "stage": job.stage,
-                    "progress": job.progress,
-                    "preliminary_result": job.preliminary_result,
-                    "final_result": job.final_result,
-                    "error_message": job.error_message,
-                },
-            )
+    def _broadcast_job(self, job: AnalysisJob) -> None:
+        self._broadcast(
+            job.id,
+            {
+                "job_id": job.id,
+                "status": job.status,
+                "stage": job.stage,
+                "progress": job.progress,
+                "preliminary_result": job.preliminary_result,
+                "final_result": job.final_result,
+                "error_message": job.error_message,
+            },
+        )
+
+    def broadcast_cancelled(self, job: AnalysisJob) -> None:
+        """Notify WebSocket listeners that a job was cancelled via the API."""
+        self._broadcast_job(job)
+
+    def _mark_cancelled(self, job_id: str) -> None:
+        self._update_job(job_id, status="cancelled", stage="cancelled", completed_at=_utcnow())
 
     def _run_job(self, job_id: str, cancel_event: threading.Event) -> None:
         try:
             with SessionLocal() as db:
                 job = db.get(AnalysisJob, job_id)
                 if job is None:
+                    return
+                if job.status == "cancelled":
+                    cancel_event.set()
                     return
                 video = db.get(Video, job.video_id)
                 if video is None:
@@ -164,6 +189,7 @@ class JobManager:
                         stage="error",
                         error_message="Associated video record not found.",
                         completed_at=_utcnow(),
+                        cancel_event=cancel_event,
                     )
                     return
 
@@ -185,16 +211,18 @@ class JobManager:
                 mode = job.mode
 
             if cancel_event.is_set():
-                self._update_job(job_id, status="cancelled", stage="cancelled", completed_at=_utcnow())
+                self._mark_cancelled(job_id)
                 return
 
-            self._update_job(
+            if not self._update_job(
                 job_id,
                 status="running",
                 stage="stage1_sampling",
                 progress=0.15,
                 started_at=_utcnow(),
-            )
+                cancel_event=cancel_event,
+            ):
+                return
 
             sample_batch = sample_video_frames(video_path, max_samples=96, max_width=640)
             context: dict[str, Any] = {
@@ -215,14 +243,20 @@ class JobManager:
             engine_results: list[EngineResult] = []
             for idx, engine in enumerate(stage1_engines):
                 if cancel_event.is_set():
-                    self._update_job(job_id, status="cancelled", stage="cancelled", completed_at=_utcnow())
+                    self._mark_cancelled(job_id)
                     return
-                self._update_job(
+                if not self._update_job(
                     job_id,
                     stage=f"stage1_{engine.category}",
                     progress=round(0.25 + (0.35 * (idx / len(stage1_engines))), 2),
-                )
+                    cancel_event=cancel_event,
+                ):
+                    return
                 engine_results.append(engine.analyze(video_path, context))
+
+            if cancel_event.is_set():
+                self._mark_cancelled(job_id)
+                return
 
             preliminary = _build_report(
                 phase="phase3_stage1_preliminary",
@@ -233,12 +267,14 @@ class JobManager:
                 results=engine_results,
                 stage_label="Stage 1 screening",
             )
-            self._update_job(
+            if not self._update_job(
                 job_id,
                 stage="stage2_face_deepfake",
                 progress=0.65,
                 preliminary_result=preliminary,
-            )
+                cancel_event=cancel_event,
+            ):
+                return
 
             # Stage 2: Bounded Parallel Deep Analysis (respects 8 GB RAM baseline)
             t_job_start = time.monotonic()
@@ -249,21 +285,49 @@ class JobManager:
                 AudioVisualEngine(),
                 ProvenanceEngine(),
             ]
-            self._update_job(job_id, stage="stage2_parallel_analysis", progress=0.72)
+            if not self._update_job(
+                job_id,
+                stage="stage2_parallel_analysis",
+                progress=0.72,
+                cancel_event=cancel_event,
+            ):
+                return
 
-            with ThreadPoolExecutor(
+            # Do NOT use `with ThreadPoolExecutor(...)` because __exit__ calls
+            # shutdown(wait=True), which blocks indefinitely on timed-out engines.
+            s2_pool = ThreadPoolExecutor(
                 max_workers=settings.stage2_concurrency, thread_name_prefix="verity-s2"
-            ) as s2_pool:
-                futures = {s2_pool.submit(eng.analyze, video_path, context): eng for eng in stage2_engines}
-                ordered_results: dict[str, EngineResult] = {}
-                for fut, eng in futures.items():
+            )
+            ordered_results: dict[str, EngineResult] = {}
+            try:
+                futures = {
+                    s2_pool.submit(eng.analyze, video_path, dict(context)): eng
+                    for eng in stage2_engines
+                }
+                pending = set(futures.keys())
+                from concurrent.futures import FIRST_COMPLETED, wait as futures_wait
+
+                while pending:
                     if cancel_event.is_set():
-                        self._update_job(job_id, status="cancelled", stage="cancelled", completed_at=_utcnow())
+                        self._mark_cancelled(job_id)
                         return
                     remaining = settings.job_timeout_seconds - (time.monotonic() - t_job_start)
                     if remaining <= 0:
                         raise TimeoutError(f"Analysis exceeded job timeout of {settings.job_timeout_seconds}s.")
-                    ordered_results[eng.name] = fut.result(timeout=remaining)
+                    done, pending = futures_wait(
+                        pending,
+                        timeout=min(0.25, remaining),
+                        return_when=FIRST_COMPLETED,
+                    )
+                    for fut in done:
+                        eng = futures[fut]
+                        ordered_results[eng.name] = fut.result()
+            finally:
+                s2_pool.shutdown(wait=False, cancel_futures=True)
+
+            if cancel_event.is_set():
+                self._mark_cancelled(job_id)
+                return
 
             for eng in stage2_engines:
                 engine_results.append(ordered_results[eng.name])
@@ -285,15 +349,20 @@ class JobManager:
                 progress=1.0,
                 final_result=final_report,
                 completed_at=_utcnow(),
+                cancel_event=cancel_event,
             )
         except Exception as exc:
-            self._update_job(
-                job_id,
-                status="failed",
-                stage="error",
-                error_message=str(exc),
-                completed_at=_utcnow(),
-            )
+            if cancel_event.is_set():
+                self._mark_cancelled(job_id)
+            else:
+                self._update_job(
+                    job_id,
+                    status="failed",
+                    stage="error",
+                    error_message=str(exc),
+                    completed_at=_utcnow(),
+                    cancel_event=cancel_event,
+                )
         finally:
             self._cancel_flags.pop(job_id, None)
 

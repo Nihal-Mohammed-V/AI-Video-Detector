@@ -1,5 +1,7 @@
 """Analysis job endpoints and WebSocket progress stream."""
 
+from datetime import datetime, timezone
+import hmac
 import html
 import json
 import uuid
@@ -9,6 +11,7 @@ from fastapi.responses import HTMLResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.db import SessionLocal, get_db
 from app.models import AnalysisJob, Video
 from app.schemas import JobCreateRequest, JobOut
@@ -77,14 +80,17 @@ def cancel_job(job_id: str, db: Session = Depends(get_db)) -> JobOut:
     job_manager.cancel(job_id)
     job.status = "cancelled"
     job.stage = "cancelled"
+    job.completed_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(job)
+    job_manager.broadcast_cancelled(job)
     return JobOut.model_validate(job)
 
 
 @router.get("/{job_id}/export/json")
 def export_job_json(job_id: str, db: Session = Depends(get_db)) -> Response:
     """Download the complete forensic report as a JSON file."""
+    job_id = _validate_uuid(job_id)
     job = db.get(AnalysisJob, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -103,6 +109,7 @@ def export_job_json(job_id: str, db: Session = Depends(get_db)) -> Response:
 @router.get("/{job_id}/export/html", response_class=HTMLResponse)
 def export_job_html(job_id: str, db: Session = Depends(get_db)) -> HTMLResponse:
     """Render a self-contained printable forensic report (saveable as PDF via browser print)."""
+    job_id = _validate_uuid(job_id)
     job = db.get(AnalysisJob, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -145,9 +152,23 @@ def export_job_html(job_id: str, db: Session = Depends(get_db)) -> HTMLResponse:
     return HTMLResponse(content=doc)
 
 
+def _ws_is_authorized(websocket: WebSocket) -> bool:
+    if not settings.api_key:
+        return True
+    token = websocket.query_params.get("api_key") or websocket.headers.get("x-api-key")
+    if not token:
+        auth = websocket.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+    return bool(token) and hmac.compare_digest(token, settings.api_key)
+
+
 @router.websocket("/{job_id}/ws")
 async def job_progress_ws(websocket: WebSocket, job_id: str) -> None:
     """Stream real-time progress updates for a job."""
+    if not _ws_is_authorized(websocket):
+        await websocket.close(code=4401, reason="Invalid or missing API key.")
+        return
     await websocket.accept()
     job_manager.register_ws(job_id, websocket)
     try:
